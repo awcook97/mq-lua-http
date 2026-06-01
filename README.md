@@ -2,36 +2,60 @@
 
 A LuaJIT FFI HTTP/HTTPS client for [RedGuides](https://github.com/redguides) [MacroQuest](https://github.com/macroquest/macroquest) Lua scripts.
 
-Talks directly to the Windows **WinHTTP** API — no luasocket, no external DLLs, no dual-static-LuaJIT conflicts.  Works safely inside MQ coroutines.
+Talks directly to the Windows **WinHTTP** API — no luasocket, no dual-static-LuaJIT conflicts.  Works safely inside MQ coroutines.
+
+It comes in two flavours:
+
+- **`lib.http.async`** — *prefer this.* Non-blocking. The request runs on a real
+  OS thread inside a tiny helper DLL while your script `mq.delay()`s, so the game
+  **never freezes** while you wait. Requires the prebuilt `http_async.dll`
+  (shipped alongside, or build it yourself — see below).
+- **`lib.http`** — the original synchronous client. Pure FFI, no DLL, but it
+  **blocks the entire client** for the duration of the request. Use it only for
+  quick local calls or where a freeze is acceptable.
+
+> ⚠️ **Use the async client unless you have a specific reason not to.** A single
+> slow or unreachable host on the sync client will stall MacroQuest (and your
+> whole EQ session) until it returns or times out — up to 30 seconds by default.
+
+The two share the same `Response` object, so `:json()`, `:headers()`,
+`:header()`, and `:text()` work identically on both.
 
 ---
 
 ## Installation
 
-Drop the `http/` folder into your `MacroQuest/lua/lib/` directory so the path is:
+Drop the `http/` folder into your `MacroQuest/lua/lib/` directory so the paths are:
 
 ```
-MacroQuest/lua/lib/http/init.lua
+MacroQuest/lua/lib/http/init.lua          (sync client)
+MacroQuest/lua/lib/http/async.lua         (async client)
+MacroQuest/lua/lib/http/http_async.dll    (helper DLL the async client loads)
 ```
 
-Then require it from any Lua script:
+`http_async.dll` ships prebuilt. If it's missing or you'd rather compile it
+yourself, see [Compiling the DLL yourself](#compiling-the-dll-yourself).
+
+Then require whichever client you want:
 
 ```lua
-local http = require('lib.http')
+local http = require('lib.http.async')   -- recommended (non-blocking)
+local http = require('lib.http')         -- synchronous (blocks the client)
 ```
 
 ---
 
-## Quick start
+## Quick start (async — recommended)
 
 ```lua
-local http = require('lib.http')
+local http = require('lib.http.async')
 
--- GET
+-- Yield-style: call from inside any MQ script coroutine. Reads like a normal
+-- synchronous call, but mq.delay()s under the hood so the game stays responsive.
 local res = http.get('https://api.example.com/data')
 if res.ok then
     print(res.status)   -- 200
-    print(res.body)     -- response body string
+    print(res:text())   -- response body string
 end
 
 -- POST with a JSON body
@@ -45,9 +69,55 @@ local res = http.request({
     url     = 'https://api.example.com/items/1',
     body    = '{"name":"bar"}',
     headers = { ['Content-Type'] = 'application/json' },
-    timeout = 10000,   -- ms, overrides session default
+    timeout = 10000,   -- ms
 })
 ```
+
+### Fire-and-forget / callback style
+
+When you don't want to pause your logic at all, start requests and collect them
+later by pumping once per frame from your main loop:
+
+```lua
+local http = require('lib.http.async')
+
+http.request_async({ url = 'https://api.example.com/a' }, function(res)
+    print('A done:', res.status)
+end)
+http.request_async({ url = 'https://api.example.com/b' }, function(res)
+    print('B done:', res.status)
+end)
+
+while running do
+    http.pump()        -- fires callbacks for any completed requests
+    -- ... your other per-frame work ...
+    mq.delay(50)
+end
+-- http.pending() returns how many requests are still in flight.
+```
+
+The async module exposes the same verb helpers as the sync client
+(`get`/`post`/`put`/`patch`/`delete`/`head` and `request`), plus
+`request_async(opts, cb)`, `pump()`, and `pending()`.
+
+---
+
+## Quick start (sync)
+
+```lua
+local http = require('lib.http')
+
+-- Blocks the whole client until the request completes or times out.
+local res = http.get('https://api.example.com/data')
+if res.ok then
+    print(res.status)
+    print(res.body)
+end
+```
+
+The sync client is otherwise identical in API (verbs, `request()`, and the
+`Response` object). It also offers an explicit `Session` for keep-alive — see
+[Session](#session) below.
 
 ---
 
@@ -81,7 +151,10 @@ These all use a shared, lazily-created `Session` under the hood.
 
 ---
 
-### Session
+### Session (sync client only)
+
+`Session` is part of the synchronous `lib.http` client. The async client manages
+its own per-request connections, so it has no `Session` type.
 
 Use an explicit `Session` when you want persistent keep-alive connections across multiple requests to the same host, a custom User-Agent, or a non-default timeout.
 
@@ -180,21 +253,93 @@ local res = http.request({ url = '...', timeout = 2000 })
 
 - MacroQuest with LuaJIT
 - Windows (uses `winhttp.dll`, present on all Windows installations)
+- The async client additionally needs `http_async.dll` next to `async.lua`
+  (shipped prebuilt; or build it yourself, below)
 - A JSON library is only required if you call `res:json()`:
   - `cjson` (recommended from MacroQuest LuaRocks Repo (Use PackageMan to install))
 
 ---
 
+## Compiling the DLL yourself
+
+`http_async.dll` is a tiny pure-C WinHTTP helper (no LuaJIT linked — it's loaded
+via `ffi.load`, not `require`). A prebuilt x64 copy ships in this folder, so most
+people never need this. Build it yourself if you've changed `native/http_async.c`
+or don't trust the binary.
+
+The source lives in `lib/http/native/` and is cross-compiled from Linux using
+**msvc-wine** (the real MSVC toolchain running under Wine), producing a native
+x64 Windows DLL.
+
+### Install the toolchain (one time)
+
+You need Wine and Python first (e.g. `sudo apt install wine python3 msitools` on
+Debian/Ubuntu), then clone and run [msvc-wine](https://github.com/mstorsjo/msvc-wine):
+
+```bash
+git clone https://github.com/mstorsjo/msvc-wine.git
+cd msvc-wine
+# Downloads the MSVC + Windows SDK packages and unpacks them into ~/opt/msvc.
+PYTHONUNBUFFERED=1 ./vsdownload.py --dest ~/opt/msvc
+./install.sh ~/opt/msvc
+```
+
+This gives you `~/opt/msvc/bin/x64/msvcenv.sh`, which the build script sources.
+See the msvc-wine README for license terms — you are downloading Microsoft's
+Build Tools, so accept their license accordingly.
+
+### Build
+
+```bash
+cd lib/http/native
+./build.sh
+```
+
+The script compiles `http_async.c` (`/MT`, `/MACHINE:X64`), then copies the DLL
+next to `async.lua` and into your MacroQuest lua tree if it finds one. Paths are
+overridable via env vars:
+
+```bash
+MSVC=~/opt/msvc \
+MQ_LUA=~/Games/MacroQuest/lua \
+./build.sh
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MSVC` | `~/opt/msvc` | msvc-wine install (must contain `bin/x64/msvcenv.sh`) |
+| `MQ_LUA` | `~/Games/MacroQuest/lua` | MQ lua dir; DLL is copied to `lib/http/` there if present |
+| `SRC` | `http_async.c` | C source to compile |
+| `OUT` | `<SRC>.dll` | output DLL name |
+
+A correct build prints a verify block where the only dependencies are
+`WINHTTP.dll` and `KERNEL32.dll` — **no `lua51.dll`**. If you ever see a LuaJIT
+dependency there, the DLL would create a second LuaJIT runtime and crash MQ with
+"cannot resume non-suspended coroutine"; don't ship it.
+
+---
+
 ## Running the tests
+
+Sync client:
 
 ```
 /lua run lib/http/tests/test_http
 ```
 
-The test suite is split into two halves:
+Async client:
+
+```
+/lua run lib/http/test_async
+```
+
+The sync suite is split into two halves:
 
 - **Unit tests** — purely in-process, no network required. Run always.
 - **Integration tests** — real HTTPS requests to [httpbin.org](https://httpbin.org). Run by default; set `SKIP_NETWORK = true` at the top of the file to skip them.
+
+The async suite exercises yield-style GET/POST, the failure path, and the
+callback API (3 concurrent requests driven by `pump()`), all against httpbin.org.
 
 Every test prints the inputs sent and outputs received so failures are easy to diagnose.
 
